@@ -1,0 +1,905 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Catch the Objects AR</title>
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Three.js -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <!-- MediaPipe สำหรับ AI Hand Tracking -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+    <!-- Font Awesome -->
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css">
+
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000; font-family: 'Prompt', sans-serif; touch-action: none; user-select: none; }
+        @import url('https://fonts.googleapis.com/css2?family=Prompt:wght@300;400;600;700&display=swap');
+        
+        #video-container { position: absolute; top: 0; left: 0; width: 100vw; height: 100vh; z-index: 1; object-fit: cover; transform: scaleX(-1); }
+        #canvas-container { position: absolute; top: 0; left: 0; width: 100vw; height: 100vh; z-index: 2; pointer-events: none; }
+        #ui-layer { position: absolute; top: 0; left: 0; width: 100vw; height: 100vh; z-index: 3; pointer-events: none; }
+        .pointer-events-auto { pointer-events: auto; }
+        
+        /* สไตล์ข้อความคะแนนลอย */
+        .floating-text {
+            position: absolute;
+            font-size: 2.5rem;
+            font-weight: bold;
+            color: white;
+            text-shadow: 0px 0px 10px rgba(0,0,0,1);
+            animation: floatUp 0.8s ease-out forwards;
+            pointer-events: none;
+            z-index: 5;
+            transform: translate(-50%, -50%);
+        }
+        @keyframes floatUp {
+            0% { opacity: 1; transform: translate(-50%, -50%) scale(0.5); }
+            50% { transform: translate(-50%, -100%) scale(1.2); }
+            100% { opacity: 0; transform: translate(-50%, -150%) scale(1); }
+        }
+
+        /* เป้าเล็งสำหรับมือ (Hand Cursor) */
+        .hand-cursor {
+            position: absolute;
+            width: 50px;
+            height: 50px;
+            border: 3px dashed rgba(255, 255, 255, 0.8);
+            border-radius: 50%;
+            transform: translate(-50%, -50%);
+            pointer-events: none;
+            z-index: 4;
+            transition: width 0.1s, height 0.1s, background-color 0.1s, border-color 0.1s;
+            display: none;
+            box-shadow: 0 0 15px rgba(255,255,255,0.5);
+        }
+        .hand-cursor.pinching {
+            width: 25px;
+            height: 25px;
+            border: 4px solid #22c55e;
+            background-color: rgba(34, 197, 94, 0.4);
+            box-shadow: 0 0 20px #22c55e;
+        }
+
+        /* เอฟเฟกต์วงน้ำเมื่อเกิดการสัมผัสหรือกำมือ */
+        .ripple {
+            position: absolute;
+            border-radius: 50%;
+            transform: translate(-50%, -50%);
+            pointer-events: none;
+            border: 4px solid rgba(255, 255, 255, 0.8);
+            animation: rippleAnim 0.5s ease-out forwards;
+            z-index: 4;
+        }
+        @keyframes rippleAnim {
+            0% { width: 0; height: 0; opacity: 1; }
+            100% { width: 100px; height: 100px; opacity: 0; }
+        }
+
+        .glass { background: rgba(255, 255, 255, 0.15); backdrop-filter: blur(10px); border: 1px solid rgba(255, 255, 255, 0.18); }
+        .loader { border: 4px solid rgba(255,255,255,0.3); border-top: 4px solid white; border-radius: 50%; width: 40px; height: 40px; animation: spin 1s linear infinite; }
+        @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
+
+        #powerup-notify { transition: all 0.3s ease; transform: translateY(-50px); opacity: 0; }
+        #powerup-notify.show { transform: translateY(0); opacity: 1; }
+    </style>
+</head>
+<body class="text-white">
+    <!-- AR Background Video -->
+    <video id="video-container" autoplay playsinline></video>
+    
+    <!-- 3D & Tracking Canvas -->
+    <div id="canvas-container"></div>
+    
+    <!-- เป้าเล็งมือ (รองรับสูงสุด 2 มือ) -->
+    <div id="hand-cursor-0" class="hand-cursor"></div>
+    <div id="hand-cursor-1" class="hand-cursor"></div>
+
+    <!-- UI Layer -->
+    <div id="ui-layer" class="flex flex-col justify-between p-4 pointer-events-auto" style="pointer-events: none;">
+        
+        <!-- Top HUD -->
+        <div class="flex justify-between items-start hidden" id="game-hud">
+            <!-- Score & Combo -->
+            <div class="glass p-3 rounded-xl flex flex-col gap-1 shadow-lg pointer-events-none">
+                <div class="text-sm text-gray-200">คะแนน</div>
+                <div class="text-3xl font-bold text-yellow-400 drop-shadow-md" id="score-display">0</div>
+                <div class="text-sm font-semibold text-orange-400 mt-1" id="combo-display">Combo: 0</div>
+                <!-- Combo Bar -->
+                <div class="w-full bg-gray-700 h-2 rounded-full mt-1 overflow-hidden">
+                    <div id="combo-bar" class="bg-orange-500 h-full w-0 transition-all duration-300"></div>
+                </div>
+            </div>
+
+            <!-- Powerup Notification -->
+            <div id="powerup-notify" class="glass px-6 py-2 rounded-full text-center font-bold text-lg text-cyan-300 shadow-xl border-cyan-500/50 hidden pointer-events-none">
+                ⚡ Slow Motion!
+            </div>
+
+            <!-- Timer & Pause -->
+            <div class="flex flex-col items-end gap-2">
+                <div class="glass p-3 rounded-xl text-center shadow-lg min-w-[80px] pointer-events-none">
+                    <div class="text-sm text-gray-200">เวลา</div>
+                    <div class="text-3xl font-bold text-white drop-shadow-md" id="time-display">60</div>
+                </div>
+                <button id="btn-pause" class="glass w-12 h-12 rounded-full flex items-center justify-center pointer-events-auto hover:bg-white/30 transition shadow-lg text-xl">
+                    <i class="fas fa-pause"></i>
+                </button>
+            </div>
+        </div>
+
+        <!-- Main Menu / Start Screen -->
+        <div id="screen-start" class="absolute inset-0 flex flex-col items-center justify-center pointer-events-auto bg-black/60 backdrop-blur-sm z-50">
+            <h1 class="text-5xl font-bold mb-2 text-transparent bg-clip-text bg-gradient-to-r from-yellow-400 to-orange-500 drop-shadow-lg text-center">Catch the Objects AR</h1>
+            <p class="text-lg text-gray-200 mb-8 max-w-md text-center">ใช้กล้องตรวจจับมือของคุณ! ขยับนิ้วโป้งกับนิ้วชี้เข้าหากัน (จีบนิ้ว) เพื่อจับสิ่งของที่ลอยมาทำคะแนนให้ได้มากที่สุด!</p>
+            
+            <div class="grid grid-cols-3 gap-4 mb-8 text-center text-sm glass p-4 rounded-xl">
+                <div>
+                    <div class="w-10 h-10 bg-green-500 rounded-full mx-auto mb-2 flex items-center justify-center shadow-[0_0_10px_#22c55e]">🍎</div>
+                    <p>ปกติ +10</p>
+                </div>
+                <div>
+                    <div class="w-10 h-10 bg-yellow-400 rounded-full mx-auto mb-2 flex items-center justify-center shadow-[0_0_10px_#facc15]">⭐</div>
+                    <p>พิเศษ +30</p>
+                </div>
+                <div>
+                    <div class="w-10 h-10 bg-gray-800 border-2 border-red-500 rounded-full mx-auto mb-2 flex items-center justify-center shadow-[0_0_10px_#ef4444]">💣</div>
+                    <p>อันตราย -20</p>
+                </div>
+            </div>
+
+            <div class="flex gap-4">
+                <label class="flex flex-col items-center gap-2 cursor-pointer">
+                    <span class="text-sm text-gray-300">ความยาก:</span>
+                    <select id="difficulty-select" class="bg-gray-800 text-white border border-gray-600 rounded px-3 py-1 outline-none">
+                        <option value="easy">Easy (ง่าย)</option>
+                        <option value="normal" selected>Normal (ปานกลาง)</option>
+                        <option value="hard">Hard (ยาก)</option>
+                    </select>
+                </label>
+            </div>
+
+            <button id="btn-start" class="mt-8 px-10 py-4 bg-gradient-to-r from-green-400 to-blue-500 rounded-full text-xl font-bold shadow-[0_0_20px_rgba(56,189,248,0.5)] hover:scale-105 transition flex items-center gap-3">
+                <i class="fas fa-camera"></i> เปิดกล้อง & เล่นเกม
+            </button>
+            <div id="loading-indicator" class="mt-4 hidden flex-col items-center gap-2">
+                <div class="loader"></div>
+                <p class="text-sm text-gray-300" id="loading-text">กำลังโหลด AI Hand Tracking...</p>
+            </div>
+        </div>
+
+        <!-- Game Over Screen -->
+        <div id="screen-gameover" class="absolute inset-0 flex flex-col items-center justify-center pointer-events-auto bg-black/80 backdrop-blur-md z-50 hidden">
+            <h2 class="text-5xl font-bold mb-6 text-red-500 drop-shadow-[0_0_10px_rgba(239,68,68,0.8)]">หมดเวลา!</h2>
+            
+            <div class="glass p-8 rounded-2xl flex flex-col gap-4 text-lg w-80 shadow-2xl border-white/20">
+                <div class="flex justify-between border-b border-white/20 pb-2">
+                    <span class="text-gray-300">คะแนนรวม:</span>
+                    <span class="font-bold text-4xl text-yellow-400" id="final-score">0</span>
+                </div>
+                <div class="flex justify-between">
+                    <span class="text-gray-300">จับของได้:</span>
+                    <span class="font-bold text-white" id="final-catches">0 ชิ้น</span>
+                </div>
+                <div class="flex justify-between">
+                    <span class="text-gray-300">Combo สูงสุด:</span>
+                    <span class="font-bold text-orange-400" id="final-combo">0</span>
+                </div>
+                <div class="flex justify-between">
+                    <span class="text-gray-300">ความแม่นยำ:</span>
+                    <span class="font-bold text-cyan-300" id="final-accuracy">0%</span>
+                </div>
+            </div>
+
+            <button id="btn-restart" class="mt-8 px-10 py-4 bg-gradient-to-r from-blue-500 to-purple-600 rounded-full text-xl font-bold shadow-[0_0_20px_rgba(168,85,247,0.5)] hover:scale-105 transition flex items-center gap-3">
+                <i class="fas fa-redo"></i> เล่นอีกครั้ง
+            </button>
+        </div>
+        
+        <!-- Pause Screen -->
+        <div id="screen-pause" class="absolute inset-0 flex flex-col items-center justify-center pointer-events-auto bg-black/60 backdrop-blur-sm z-50 hidden">
+            <h2 class="text-4xl font-bold mb-8 tracking-widest">PAUSED</h2>
+            <button id="btn-resume" class="px-10 py-4 bg-white/20 hover:bg-white/30 border border-white/50 rounded-full text-xl font-bold transition flex items-center gap-3">
+                <i class="fas fa-play"></i> ทำต่อ
+            </button>
+        </div>
+
+    </div>
+
+    <!-- ลิงก์ระบบสัมผัส (Touch) เป็นตัวเลือกสำรอง หากการตรวจจับมือหลุด -->
+    <div id="touch-layer" class="absolute inset-0 z-4 w-full h-full" style="touch-action: none; pointer-events: auto; display: none;"></div>
+
+    <script>
+        // --- 1. Audio System (Synthesizer & Web Speech API) ---
+        const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        let bgmOsc, bgmFilter, bgmGain, bgmLfo, bgmInterval;
+        let bgmStep = 0;
+        const bgmNotes = [220, 261.63, 329.63, 440, 329.63, 261.63];
+
+        function playSound(type) {
+            if (audioCtx.state === 'suspended') return;
+            const now = audioCtx.currentTime;
+            
+            if (type === 'catch' || type === 'special') {
+                // เสียงช้างร้องแปร๋น (เมื่อคะแนนบวก)
+                const osc = audioCtx.createOscillator();
+                const gain = audioCtx.createGain();
+                osc.type = 'sawtooth';
+                
+                let baseFreq = type === 'special' ? 500 : 400; // ของพิเศษเสียงแหลมกว่านิดหน่อย
+                osc.frequency.setValueAtTime(baseFreq, now);
+                osc.frequency.linearRampToValueAtTime(baseFreq + 300, now + 0.2); // เสียงเชิดสูงขึ้น
+                osc.frequency.exponentialRampToValueAtTime(150, now + 0.8); // ดรอปต่ำลงเหมือนช้างร้อง
+
+                gain.gain.setValueAtTime(0, now);
+                gain.gain.linearRampToValueAtTime(0.4, now + 0.1);
+                gain.gain.exponentialRampToValueAtTime(0.01, now + 0.8);
+
+                osc.connect(gain);
+                gain.connect(audioCtx.destination);
+                osc.start(now); osc.stop(now + 0.8);
+                
+            } else if (type === 'danger') {
+                // เสียงม้าร้องฮี้ (เมื่อคะแนนถูกลบ)
+                const osc = audioCtx.createOscillator();
+                const gain = audioCtx.createGain();
+                const lfo = audioCtx.createOscillator(); // ตัวทำเสียงสั่นรัว
+                const lfoGain = audioCtx.createGain();
+
+                osc.type = 'square';
+                osc.frequency.setValueAtTime(1000, now);
+                osc.frequency.exponentialRampToValueAtTime(400, now + 1.0); // เสียงลากต่ำลง
+
+                // ทำ Vibrato แบบม้าร้อง
+                lfo.type = 'sine';
+                lfo.frequency.setValueAtTime(25, now); // สั่นอย่างรวดเร็ว (25Hz)
+                lfoGain.gain.setValueAtTime(150, now); // ความลึกของการสั่น
+
+                lfo.connect(lfoGain);
+                lfoGain.connect(osc.frequency);
+
+                gain.gain.setValueAtTime(0, now);
+                gain.gain.linearRampToValueAtTime(0.3, now + 0.1);
+                gain.gain.exponentialRampToValueAtTime(0.01, now + 1.0);
+
+                osc.connect(gain);
+                gain.connect(audioCtx.destination);
+                osc.start(now); lfo.start(now);
+                osc.stop(now + 1.0); lfo.stop(now + 1.0);
+                
+            } else if (type === 'combo') {
+                const osc = audioCtx.createOscillator();
+                const gain = audioCtx.createGain();
+                osc.connect(gain); gain.connect(audioCtx.destination);
+                osc.type = 'triangle'; osc.frequency.setValueAtTime(800, now); osc.frequency.linearRampToValueAtTime(1600, now + 0.2);
+                gain.gain.setValueAtTime(0.3, now); gain.gain.linearRampToValueAtTime(0, now + 0.4);
+                osc.start(now); osc.stop(now + 0.4);
+                
+            } else if (type === 'powerup') {
+                const osc = audioCtx.createOscillator();
+                const gain = audioCtx.createGain();
+                osc.connect(gain); gain.connect(audioCtx.destination);
+                osc.type = 'sine'; osc.frequency.setValueAtTime(400, now); osc.frequency.exponentialRampToValueAtTime(2000, now + 0.5);
+                gain.gain.setValueAtTime(0.3, now); gain.gain.linearRampToValueAtTime(0, now + 0.5);
+                osc.start(now); osc.stop(now + 0.5);
+            }
+        }
+
+        function triggerVibration(type) {
+            if (!navigator.vibrate) return;
+            if (type === 'catch') navigator.vibrate(30);
+            if (type === 'special') navigator.vibrate([30, 50, 30]);
+            if (type === 'danger') navigator.vibrate(200);
+            if (type === 'combo') navigator.vibrate([50, 50, 50, 50, 100]);
+        }
+
+        function speakPeungMang() {
+            if ('speechSynthesis' in window) {
+                window.speechSynthesis.cancel();
+                const msg = new SpeechSynthesisUtterance("เปิงม่าง");
+                msg.lang = 'th-TH'; msg.rate = 2.0; msg.pitch = 1.2;
+                window.speechSynthesis.speak(msg);
+            }
+        }
+
+        function playChing(type) {
+            if (audioCtx.state === 'suspended' || gameState !== 'playing') return;
+            const now = audioCtx.currentTime;
+
+            const osc1 = audioCtx.createOscillator();
+            const osc2 = audioCtx.createOscillator();
+            const gain = audioCtx.createGain();
+
+            osc1.type = 'triangle';
+            osc2.type = 'sine';
+            osc1.frequency.setValueAtTime(3200, now);
+            osc2.frequency.setValueAtTime(4500, now);
+
+            osc1.connect(gain);
+            osc2.connect(gain);
+            gain.connect(audioCtx.destination);
+
+            if (type === 'ching') {
+                gain.gain.setValueAtTime(0.08, now);
+                gain.gain.exponentialRampToValueAtTime(0.001, now + 1.2);
+                osc1.start(now); osc1.stop(now + 1.2);
+                osc2.start(now); osc2.stop(now + 1.2);
+            } else if (type === 'chap') {
+                gain.gain.setValueAtTime(0.12, now);
+                gain.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
+                osc1.start(now); osc1.stop(now + 0.15);
+                osc2.start(now); osc2.stop(now + 0.15);
+            }
+        }
+
+        function playDrum(type, time) {
+            if (audioCtx.state === 'suspended' || gameState !== 'playing') return;
+            if (type === 'kick') {
+                const osc = audioCtx.createOscillator(); const gain = audioCtx.createGain();
+                osc.type = 'sine'; osc.frequency.setValueAtTime(150, time); osc.frequency.exponentialRampToValueAtTime(10, time + 0.5);
+                gain.gain.setValueAtTime(1, time); gain.gain.exponentialRampToValueAtTime(0.001, time + 0.5);
+                osc.connect(gain); gain.connect(audioCtx.destination); osc.start(time); osc.stop(time + 0.5);
+            } else if (type === 'snare') {
+                const osc = audioCtx.createOscillator(); const filter = audioCtx.createBiquadFilter(); const gain = audioCtx.createGain();
+                osc.type = 'square'; osc.frequency.setValueAtTime(250, time);
+                filter.type = 'bandpass'; filter.frequency.setValueAtTime(2000, time);
+                gain.gain.setValueAtTime(1, time); gain.gain.exponentialRampToValueAtTime(0.001, time + 0.2);
+                osc.connect(filter); filter.connect(gain); gain.connect(audioCtx.destination); osc.start(time); osc.stop(time + 0.2);
+            } else if (type === 'hihat') {
+                const osc = audioCtx.createOscillator(); const filter = audioCtx.createBiquadFilter(); const gain = audioCtx.createGain();
+                osc.type = 'square'; osc.frequency.setValueAtTime(500, time);
+                filter.type = 'highpass'; filter.frequency.setValueAtTime(7000, time);
+                gain.gain.setValueAtTime(0.3, time); gain.gain.exponentialRampToValueAtTime(0.001, time + 0.05);
+                osc.connect(filter); filter.connect(gain); gain.connect(audioCtx.destination); osc.start(time); osc.stop(time + 0.05);
+            } else if (type === 'tom') {
+                // เพิ่มเสียงกลองทอม / กลองทัด (Tom Drum)
+                const osc = audioCtx.createOscillator(); const gain = audioCtx.createGain();
+                osc.type = 'triangle'; // คลื่นสามเหลี่ยมให้ความกังวานคล้ายกลองหนัง
+                osc.frequency.setValueAtTime(150, time); 
+                osc.frequency.exponentialRampToValueAtTime(50, time + 0.4); // เสียงทุ้มลง
+                gain.gain.setValueAtTime(1.0, time); 
+                gain.gain.exponentialRampToValueAtTime(0.01, time + 0.4);
+                osc.connect(gain); gain.connect(audioCtx.destination); osc.start(time); osc.stop(time + 0.4);
+            }
+        }
+
+        function playFluteSynth(time) {
+            if (audioCtx.state === 'suspended' || gameState !== 'playing') return;
+            const pentatonic = [392, 440, 523.25, 587.33, 698.46, 783.99]; // G Minor Pentatonic
+            const freq = pentatonic[Math.floor(Math.random() * pentatonic.length)];
+
+            const osc = audioCtx.createOscillator();
+            const gain = audioCtx.createGain();
+            const vibratoOsc = audioCtx.createOscillator();
+            const vibratoGain = audioCtx.createGain();
+
+            osc.type = 'sine';
+            osc.frequency.setValueAtTime(freq, time);
+            
+            vibratoOsc.type = 'sine';
+            vibratoOsc.frequency.setValueAtTime(6, time); // Vibrato speed
+            vibratoGain.gain.setValueAtTime(15, time); // Vibrato depth
+            vibratoOsc.connect(vibratoGain);
+            vibratoGain.connect(osc.frequency);
+
+            gain.gain.setValueAtTime(0, time);
+            gain.gain.linearRampToValueAtTime(0.2, time + 0.1);
+            gain.gain.exponentialRampToValueAtTime(0.001, time + 1.0);
+
+            osc.connect(gain);
+            gain.connect(audioCtx.destination);
+
+            osc.start(time); vibratoOsc.start(time);
+            osc.stop(time + 1.0); vibratoOsc.stop(time + 1.0);
+        }
+
+        function playGhostSound(time) {
+            if (audioCtx.state === 'suspended' || gameState !== 'playing') return;
+            
+            const osc1 = audioCtx.createOscillator();
+            const osc2 = audioCtx.createOscillator();
+            const gain = audioCtx.createGain();
+            const lfo = audioCtx.createOscillator();
+            const lfoGain = audioCtx.createGain();
+
+            osc1.type = 'sine'; osc2.type = 'sine';
+            osc1.frequency.setValueAtTime(400, time);
+            osc2.frequency.setValueAtTime(405, time); // เสียงเหลื่อมกันเล็กน้อยให้ดูหลอน (Detune)
+
+            // ลากเสียงสูงขึ้นและต่ำลง (Gliding)
+            osc1.frequency.exponentialRampToValueAtTime(600, time + 2);
+            osc2.frequency.exponentialRampToValueAtTime(605, time + 2);
+            osc1.frequency.exponentialRampToValueAtTime(300, time + 4);
+            osc2.frequency.exponentialRampToValueAtTime(305, time + 4);
+
+            // ตัวสร้างคลื่นสั่น (Vibrato โหยหวน)
+            lfo.type = 'sine';
+            lfo.frequency.setValueAtTime(5, time);
+            lfoGain.gain.setValueAtTime(25, time);
+            
+            lfo.connect(lfoGain);
+            lfoGain.connect(osc1.frequency);
+            lfoGain.connect(osc2.frequency);
+
+            // เฟดเสียงเข้า-ออกแบบช้าๆ
+            gain.gain.setValueAtTime(0, time);
+            gain.gain.linearRampToValueAtTime(0.15, time + 2); 
+            gain.gain.linearRampToValueAtTime(0, time + 4);
+
+            osc1.connect(gain); osc2.connect(gain);
+            gain.connect(audioCtx.destination);
+
+            osc1.start(time); osc2.start(time); lfo.start(time);
+            osc1.stop(time + 4); osc2.stop(time + 4); lfo.stop(time + 4);
+        }
+
+        function playMelodyStep() {
+            if (audioCtx.state === 'suspended' || gameState !== 'playing') return;
+            const now = audioCtx.currentTime;
+            
+            // Ching-Chap rhythm
+            if (bgmStep % 8 === 0) {
+                playChing('ching');
+            } else if (bgmStep % 8 === 4) {
+                playChing('chap');
+            }
+
+            if (bgmStep % 8 === 0) playDrum('kick', now);
+            if (bgmStep % 8 === 2) playDrum('hihat', now);
+            if (bgmStep % 8 === 4) playDrum('snare', now);
+            if (bgmStep % 8 === 6) playDrum('hihat', now);
+            if (bgmStep % 16 === 11 || bgmStep % 16 === 14) playDrum('kick', now);
+            
+            // เพิ่มจังหวะรัวกลองทอม (Tom Fills) แทรกความเร้าใจ
+            if (bgmStep % 32 === 26 || bgmStep % 32 === 28 || bgmStep % 32 === 30) {
+                playDrum('tom', now);
+            }
+            
+            if (bgmStep % 16 === 0 || bgmStep % 16 === 8) {
+                if (Math.random() > 0.3) playFluteSynth(now);
+            }
+
+            // สุ่มแทรกเสียงผีหลอนๆ เป็นระยะๆ (เช่น ทุกๆ 64 จังหวะ)
+            if (bgmStep % 64 === 32) {
+                if (Math.random() > 0.4) playGhostSound(now); // มีโอกาส 40% ที่จะเล่นเสียงผี
+            }
+            
+            bgmStep++;
+        }
+
+        function startBGM() {
+            if (bgmInterval) clearInterval(bgmInterval);
+            const now = audioCtx.currentTime;
+            
+            bgmOsc = audioCtx.createOscillator(); bgmOsc.type = 'sawtooth'; bgmOsc.frequency.setValueAtTime(55, now);
+            bgmFilter = audioCtx.createBiquadFilter(); bgmFilter.type = 'lowpass'; bgmFilter.frequency.setValueAtTime(200, now);
+            bgmLfo = audioCtx.createOscillator(); bgmLfo.type = 'sine'; bgmLfo.frequency.setValueAtTime(2, now);
+            const lfoGain = audioCtx.createGain(); lfoGain.gain.setValueAtTime(150, now);
+            bgmGain = audioCtx.createGain(); bgmGain.gain.setValueAtTime(0, now); bgmGain.gain.linearRampToValueAtTime(0.15, now + 1);
+
+            bgmLfo.connect(lfoGain); lfoGain.connect(bgmFilter.frequency);
+            bgmOsc.connect(bgmFilter); bgmFilter.connect(bgmGain); bgmGain.connect(audioCtx.destination);
+
+            bgmOsc.start(now); bgmLfo.start(now);
+            bgmStep = 0; bgmInterval = setInterval(playMelodyStep, 250);
+        }
+
+        function stopBGM() {
+            if (bgmInterval) clearInterval(bgmInterval);
+            if (bgmGain) {
+                bgmGain.gain.linearRampToValueAtTime(0, audioCtx.currentTime + 0.5);
+                setTimeout(() => { if (bgmOsc) bgmOsc.stop(); if (bgmLfo) bgmLfo.stop(); }, 500);
+            }
+        }
+
+        // --- 2. Game State & Variables ---
+        let gameState = 'start'; 
+        let score = 0, timeRemaining = 60, combo = 0, maxCombo = 0;
+        let totalAttempts = 0, totalCatches = 0, difficulty = 'normal';
+        let elapsedTime = 0, lastTime = 0, gameTimerInterval;
+
+        let powerupActive = false, timeScale = 1.0, scoreMultiplier = 1, magnetActive = false, freezeActive = false, powerupTimer = 0;
+
+        const diffSettings = {
+            easy: { spawnBase: 2000, speedBase: 1.0 },
+            normal: { spawnBase: 1500, speedBase: 1.5 },
+            hard: { spawnBase: 1000, speedBase: 2.2 }
+        };
+
+        // --- 3. Three.js Setup (AR Rendering) ---
+        const container = document.getElementById('canvas-container');
+        const scene = new THREE.Scene();
+        const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 1000);
+        camera.position.z = 10;
+        
+        const renderer = new THREE.WebGLRenderer({ alpha: true, antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+        container.appendChild(renderer.domElement);
+
+        const ambientLight = new THREE.AmbientLight(0xffffff, 0.6); scene.add(ambientLight);
+        const dirLight = new THREE.DirectionalLight(0xffffff, 0.8); dirLight.position.set(5, 10, 5); scene.add(dirLight);
+
+        const objects = []; const particles = [];
+        
+        const matNormal = new THREE.MeshPhongMaterial({ color: 0x22c55e, shininess: 100 }); 
+        const matSpecial = new THREE.MeshPhongMaterial({ color: 0xfacc15, shininess: 200, flatShading: true }); 
+        const matDanger = new THREE.MeshPhongMaterial({ color: 0x1f2937, shininess: 10 }); 
+        const matBombFuse = new THREE.MeshPhongMaterial({ color: 0xef4444 }); 
+
+        const geoApple = new THREE.SphereGeometry(0.8, 32, 32);
+        const geoDiamond = new THREE.OctahedronGeometry(0.8, 0);
+        const geoBomb = new THREE.SphereGeometry(0.8, 32, 32);
+        const geoFuse = new THREE.CylinderGeometry(0.1, 0.1, 0.4);
+
+        function createGameObject(type) {
+            let mesh, radius = 0.8;
+            if (type === 'normal') mesh = new THREE.Mesh(geoApple, matNormal);
+            else if (type === 'special') mesh = new THREE.Mesh(geoDiamond, matSpecial);
+            else if (type === 'danger') {
+                mesh = new THREE.Group();
+                const body = new THREE.Mesh(geoBomb, matDanger);
+                const fuse = new THREE.Mesh(geoFuse, matBombFuse); fuse.position.y = 0.8;
+                mesh.add(body); mesh.add(fuse); radius = 0.9;
+            }
+
+            const edge = Math.random();
+            let startX, startY;
+            const boundsX = 8, boundsY = 6;
+            
+            if (edge < 0.25) { startX = -boundsX; startY = (Math.random() - 0.5) * boundsY * 2; }
+            else if (edge < 0.5) { startX = boundsX; startY = (Math.random() - 0.5) * boundsY * 2; }
+            else if (edge < 0.75) { startX = (Math.random() - 0.5) * boundsX * 2; startY = -boundsY; }
+            else { startX = (Math.random() - 0.5) * boundsX * 2; startY = boundsY; }
+
+            mesh.position.set(startX, startY, (Math.random() - 0.5) * 4);
+            
+            let speedMult = diffSettings[difficulty].speedBase;
+            if (elapsedTime > 45) speedMult *= 1.5; else if (elapsedTime > 30) speedMult *= 1.3; else if (elapsedTime > 15) speedMult *= 1.15;
+
+            const velocity = new THREE.Vector3((Math.random() - 0.5) * 4 - startX, (Math.random() - 0.5) * 4 - startY, 0).normalize().multiplyScalar(0.05 * speedMult);
+            const rotationSpeed = new THREE.Vector3(Math.random()*0.1, Math.random()*0.1, Math.random()*0.1);
+
+            scene.add(mesh);
+            objects.push({ mesh, type, velocity, rotationSpeed, radius });
+        }
+
+        function createParticles(position, colorHex) {
+            const particleCount = 20; const geo = new THREE.BufferGeometry(); const posArray = new Float32Array(particleCount * 3); const velArray = [];
+            for(let i=0; i<particleCount; i++) {
+                posArray[i*3] = position.x; posArray[i*3+1] = position.y; posArray[i*3+2] = position.z;
+                velArray.push(new THREE.Vector3((Math.random() - 0.5) * 2, (Math.random() - 0.5) * 2, (Math.random() - 0.5) * 2).normalize().multiplyScalar(Math.random() * 0.2));
+            }
+            geo.setAttribute('position', new THREE.BufferAttribute(posArray, 3));
+            const mat = new THREE.PointsMaterial({ size: 0.2, color: colorHex, transparent: true, opacity: 1 });
+            const points = new THREE.Points(geo, mat); scene.add(points); particles.push({ points, velArray, life: 1.0 });
+        }
+
+        function toScreenPosition(obj, camera) {
+            const vector = new THREE.Vector3(); obj.getWorldPosition(vector); vector.project(camera);
+            const widthHalf = 0.5 * window.innerWidth, heightHalf = 0.5 * window.innerHeight;
+            return { x: (vector.x * widthHalf) + widthHalf, y: -(vector.y * heightHalf) + heightHalf };
+        }
+
+        // --- Visual Effects & Logic ---
+        function showFloatingText(text, x, y, color) {
+            const el = document.createElement('div'); el.className = 'floating-text'; el.innerText = text;
+            el.style.left = `${x}px`; el.style.top = `${y}px`; el.style.color = color;
+            document.body.appendChild(el); setTimeout(() => { el.remove(); }, 800);
+        }
+
+        function createRipple(x, y) {
+            const ripple = document.createElement('div'); ripple.className = 'ripple';
+            ripple.style.left = `${x}px`; ripple.style.top = `${y}px`;
+            document.body.appendChild(ripple); setTimeout(() => ripple.remove(), 500);
+        }
+
+        // --- 4. AI Hand Tracking (MediaPipe) ---
+        const videoElement = document.getElementById('video-container');
+        const cursors = [document.getElementById('hand-cursor-0'), document.getElementById('hand-cursor-1')];
+        let lastPinchStates = [false, false];
+
+        const hands = new Hands({locateFile: (file) => {
+            return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+        }});
+        hands.setOptions({
+            maxNumHands: 2,
+            modelComplexity: 1,
+            minDetectionConfidence: 0.7,
+            minTrackingConfidence: 0.7
+        });
+
+        hands.onResults((results) => {
+            if (gameState !== 'playing') {
+                cursors.forEach(c => c.style.display = 'none');
+                return;
+            }
+
+            // ซ่อนเป้าเล็งทั้งหมดก่อน
+            cursors.forEach(c => c.style.display = 'none');
+
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                results.multiHandLandmarks.forEach((landmarks, index) => {
+                    if(index > 1) return; // รับแค่ 2 มือ
+
+                    const thumbTip = landmarks[4];
+                    const indexTip = landmarks[8];
+                    const palmBase = landmarks[0]; // ใช้ฐานฝ่ามือช่วยกะจุดศูนย์กลาง
+
+                    // กล้องถูกกระจกสลับซ้ายขวา ต้องคำนวณ (1 - x)
+                    const screenX = (1 - palmBase.x) * window.innerWidth;
+                    const screenY = palmBase.y * window.innerHeight;
+
+                    const cursor = cursors[index];
+                    cursor.style.display = 'block';
+                    cursor.style.left = `${screenX}px`;
+                    cursor.style.top = `${screenY}px`;
+
+                    // คำนวณระยะห่างระหว่างนิ้วโป้งและนิ้วชี้
+                    const dx = indexTip.x - thumbTip.x;
+                    const dy = indexTip.y - thumbTip.y;
+                    const dz = indexTip.z - thumbTip.z;
+                    const pinchDist = Math.sqrt(dx*dx + dy*dy + dz*dz);
+                    
+                    const pinchThreshold = 0.08; // ความอ่อนไหวในการจับ
+                    const isPinching = pinchDist < pinchThreshold;
+
+                    if (isPinching) {
+                        cursor.classList.add('pinching');
+                        if (!lastPinchStates[index]) {
+                            // เมื่อเริ่มกำมือ ให้พยายามจับสิ่งของ
+                            createRipple(screenX, screenY);
+                            attemptCatch(screenX, screenY);
+                        }
+                    } else {
+                        cursor.classList.remove('pinching');
+                    }
+                    
+                    lastPinchStates[index] = isPinching;
+                });
+            } else {
+                lastPinchStates = [false, false];
+            }
+        });
+
+        const camera_util = new Camera(videoElement, {
+            onFrame: async () => {
+                await hands.send({image: videoElement});
+            },
+            width: 1280,
+            height: 720
+        });
+
+        // --- 5. Touch System (ระบบแตะจอเป็นตัวเลือกเสริม) ---
+        const touchLayer = document.getElementById('touch-layer');
+        function handleTouchInteraction(e) {
+            e.preventDefault();
+            if (gameState !== 'playing') return;
+            let touchX, touchY;
+            if (e.type.includes('mouse')) {
+                if (e.buttons !== 1) return;
+                touchX = e.clientX; touchY = e.clientY;
+            } else if (e.touches.length > 0) {
+                touchX = e.touches[0].clientX; touchY = e.touches[0].clientY;
+            } else return;
+
+            createRipple(touchX, touchY);
+            attemptCatch(touchX, touchY);
+        }
+
+        touchLayer.addEventListener('mousedown', handleTouchInteraction);
+        touchLayer.addEventListener('mousemove', handleTouchInteraction);
+        touchLayer.addEventListener('touchstart', handleTouchInteraction, {passive: false});
+        touchLayer.addEventListener('touchmove', handleTouchInteraction, {passive: false});
+
+        // --- 6. Catch & Logic ---
+        function attemptCatch(x, y) {
+            totalAttempts++;
+            const hitboxExpansion = window.innerWidth / 10; // ให้พื้นที่จับกว้างขึ้นเล็กน้อยเพื่อความง่าย
+            
+            for (let i = objects.length - 1; i >= 0; i--) {
+                const obj = objects[i];
+                const objPos2D = toScreenPosition(obj.mesh, camera);
+                const dist = Math.hypot(x - objPos2D.x, y - objPos2D.y);
+                const hitRadius = ((window.innerWidth / 15) * obj.radius) + hitboxExpansion;
+
+                if (dist < hitRadius) {
+                    totalCatches++;
+                    let pts = 0, color = '#fff';
+                    
+                    if (obj.type === 'normal') {
+                        pts = 10 * scoreMultiplier; color = '#22c55e'; playSound('catch'); triggerVibration('catch'); createParticles(obj.mesh.position, 0x22c55e);
+                    } else if (obj.type === 'special') {
+                        pts = 30 * scoreMultiplier; color = '#facc15'; playSound('special'); triggerVibration('special'); createParticles(obj.mesh.position, 0xfacc15);
+                    } else if (obj.type === 'danger') {
+                        pts = -20; color = '#ef4444'; playSound('danger'); triggerVibration('danger'); combo = 0; createParticles(obj.mesh.position, 0xef4444);
+                    }
+
+                    score += pts;
+                    if (obj.type !== 'danger') {
+                        combo++; speakPeungMang();
+                        if (combo > maxCombo) maxCombo = combo;
+                    }
+
+                    if (combo > 0 && combo % 5 === 0) {
+                        score += 50 * scoreMultiplier; showFloatingText("COMBO +50!", x, y - 50, '#f97316'); playSound('combo'); triggerVibration('combo');
+                    }
+
+                    updateHUD();
+                    showFloatingText((pts > 0 ? '+' : '') + pts, objPos2D.x, objPos2D.y, color);
+
+                    scene.remove(obj.mesh); objects.splice(i, 1);
+                    break; // จับทีละชิ้น
+                }
+            }
+        }
+
+        // --- 7. Game Loop & UI ---
+        let lastSpawnTime = 0, lastPowerupTime = 0;
+
+        function updateHUD() {
+            document.getElementById('score-display').innerText = score;
+            document.getElementById('combo-display').innerText = `Combo: ${combo}`;
+            const progress = (combo % 5) / 5 * 100;
+            const bar = document.getElementById('combo-bar'); bar.style.width = `${progress}%`;
+            if (combo >= 5) bar.classList.replace('bg-orange-500', 'bg-red-500'); else bar.classList.replace('bg-red-500', 'bg-orange-500');
+        }
+
+        function triggerPowerup() {
+            const types = ['slow', 'double', 'magnet', 'freeze']; const type = types[Math.floor(Math.random() * types.length)];
+            powerupActive = true; timeScale = 1.0; scoreMultiplier = 1; magnetActive = false; freezeActive = false;
+            const notify = document.getElementById('powerup-notify'); notify.classList.remove('hidden'); playSound('powerup');
+
+            if (type === 'slow') { timeScale = 0.3; notify.innerHTML = "🐢 Slow Motion!"; }
+            else if (type === 'double') { scoreMultiplier = 2; notify.innerHTML = "✨ Double Score x2!"; }
+            else if (type === 'magnet') { magnetActive = true; notify.innerHTML = "🧲 Magnet Hand!"; }
+            else if (type === 'freeze') { freezeActive = true; notify.innerHTML = "❄️ Freeze Time!"; }
+
+            notify.classList.add('show');
+            clearTimeout(powerupTimer);
+            powerupTimer = setTimeout(() => {
+                powerupActive = false; timeScale = 1.0; scoreMultiplier = 1; magnetActive = false; freezeActive = false; notify.classList.remove('show');
+            }, 5000);
+        }
+
+        function gameLoop(time) {
+            requestAnimationFrame(gameLoop);
+            renderer.render(scene, camera);
+            if (gameState !== 'playing') return;
+
+            const delta = (time - lastTime) / 1000; lastTime = time;
+
+            for (let i = objects.length - 1; i >= 0; i--) {
+                const obj = objects[i];
+                if (!freezeActive) {
+                    let finalVel = obj.velocity.clone().multiplyScalar(timeScale);
+                    if (magnetActive) {
+                        const pull = new THREE.Vector3().subVectors(camera.position, obj.mesh.position).normalize().multiplyScalar(0.02); finalVel.add(pull);
+                    }
+                    obj.mesh.position.add(finalVel);
+                    obj.mesh.rotation.x += obj.rotationSpeed.x * timeScale; obj.mesh.rotation.y += obj.rotationSpeed.y * timeScale;
+                }
+
+                if (Math.abs(obj.mesh.position.x) > 12 || Math.abs(obj.mesh.position.y) > 10 || obj.mesh.position.z > 5) {
+                    scene.remove(obj.mesh); objects.splice(i, 1);
+                    if (obj.type !== 'danger') { combo = 0; updateHUD(); }
+                }
+            }
+
+            for (let i = particles.length - 1; i >= 0; i--) {
+                const p = particles[i]; p.life -= delta * 2;
+                if (p.life <= 0) { scene.remove(p.points); particles.splice(i, 1); continue; }
+                const pos = p.points.geometry.attributes.position.array;
+                for(let j=0; j<pos.length; j+=3) { pos[j] += p.velArray[j/3].x; pos[j+1] += p.velArray[j/3].y; pos[j+2] += p.velArray[j/3].z; }
+                p.points.geometry.attributes.position.needsUpdate = true; p.points.material.opacity = p.life;
+            }
+
+            const currentRealTime = performance.now();
+            let baseRate = diffSettings[difficulty].spawnBase;
+            if (elapsedTime > 45) baseRate *= 0.6; else if (elapsedTime > 30) baseRate *= 0.75; else if (elapsedTime > 15) baseRate *= 0.9;
+
+            if (currentRealTime - lastSpawnTime > baseRate) {
+                lastSpawnTime = currentRealTime;
+                const rand = Math.random(); let type = 'normal';
+                if (rand > 0.85) type = 'special'; else if (rand > 0.65) type = 'danger';
+                createGameObject(type);
+                if (difficulty === 'hard' && Math.random() > 0.5) createGameObject('normal');
+            }
+
+            if (elapsedTime - lastPowerupTime > 20 && elapsedTime < 55) { lastPowerupTime = elapsedTime; triggerPowerup(); }
+        }
+
+        // --- 8. Core Control ---
+        function updateTimer() {
+            if (gameState !== 'playing') return;
+            timeRemaining--; elapsedTime++;
+            document.getElementById('time-display').innerText = timeRemaining;
+            if (timeRemaining <= 0) endGame();
+        }
+
+        function startGame() {
+            document.getElementById('loading-indicator').classList.remove('hidden');
+            document.getElementById('loading-text').innerText = "กำลังเข้าถึงกล้องและโหลด AI...";
+            document.getElementById('btn-start').disabled = true;
+            
+            difficulty = document.getElementById('difficulty-select').value;
+            if (audioCtx.state === 'suspended') audioCtx.resume();
+
+            camera_util.start().then(() => {
+                document.getElementById('screen-start').classList.add('hidden');
+                document.getElementById('screen-gameover').classList.add('hidden');
+                document.getElementById('game-hud').classList.remove('hidden');
+                document.getElementById('touch-layer').style.display = 'block'; // เปิดให้แตะเสริมได้
+                
+                score = 0; timeRemaining = 60; elapsedTime = 0; combo = 0; maxCombo = 0; totalAttempts = 0; totalCatches = 0;
+                lastSpawnTime = performance.now(); lastPowerupTime = 0;
+                
+                objects.forEach(obj => scene.remove(obj.mesh)); objects.length = 0;
+                
+                updateHUD(); document.getElementById('time-display').innerText = timeRemaining;
+                gameState = 'playing'; lastTime = performance.now();
+                
+                clearInterval(gameTimerInterval); gameTimerInterval = setInterval(updateTimer, 1000);
+                startBGM(); requestAnimationFrame(gameLoop);
+            }).catch(err => {
+                const errorText = document.getElementById('loading-text');
+                errorText.innerText = "ไม่สามารถเข้าถึงกล้องได้ กรุณาอนุญาตการใช้งานกล้อง: " + err;
+                errorText.classList.add('text-red-400');
+                document.getElementById('loading-indicator').querySelector('.loader').style.display = 'none';
+                setTimeout(() => {
+                    document.getElementById('loading-indicator').classList.add('hidden');
+                    document.getElementById('btn-start').disabled = false;
+                    errorText.innerText = "กำลังโหลด AI Hand Tracking...";
+                    errorText.classList.remove('text-red-400');
+                    document.getElementById('loading-indicator').querySelector('.loader').style.display = 'block';
+                }, 4000);
+            });
+        }
+
+        function pauseGame() {
+            if (gameState === 'playing') {
+                gameState = 'paused'; document.getElementById('screen-pause').classList.remove('hidden');
+                clearInterval(gameTimerInterval); stopBGM(); document.getElementById('touch-layer').style.display = 'none';
+            }
+        }
+
+        function resumeGame() {
+            if (gameState === 'paused') {
+                gameState = 'playing'; document.getElementById('screen-pause').classList.add('hidden');
+                lastTime = performance.now(); gameTimerInterval = setInterval(updateTimer, 1000);
+                startBGM(); document.getElementById('touch-layer').style.display = 'block';
+            }
+        }
+
+        function endGame() {
+            gameState = 'gameover'; clearInterval(gameTimerInterval); stopBGM();
+            document.getElementById('game-hud').classList.add('hidden');
+            document.getElementById('screen-gameover').classList.remove('hidden');
+            document.getElementById('powerup-notify').classList.remove('show');
+            document.getElementById('touch-layer').style.display = 'none';
+            cursors.forEach(c => c.style.display = 'none');
+
+            const accuracy = totalAttempts > 0 ? Math.round((totalCatches / totalAttempts) * 100) : 0;
+            document.getElementById('final-score').innerText = score;
+            document.getElementById('final-catches').innerText = `${totalCatches} ชิ้น`;
+            document.getElementById('final-combo').innerText = maxCombo;
+            document.getElementById('final-accuracy').innerText = `${accuracy}%`;
+
+            objects.forEach(obj => scene.remove(obj.mesh)); objects.length = 0;
+        }
+
+        document.getElementById('btn-start').addEventListener('click', startGame);
+        document.getElementById('btn-restart').addEventListener('click', startGame);
+        document.getElementById('btn-pause').addEventListener('click', pauseGame);
+        document.getElementById('btn-resume').addEventListener('click', resumeGame);
+
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight; camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+    </script>
+</body>
+</html>
